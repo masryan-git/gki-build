@@ -1,204 +1,130 @@
-name: Build GKI android12-5.10 (Non-Root + BBR + WG + WALT + Opts)
+name: Build GKI Kernel with KSU-Next and SUSFS (Optimized)
 
 on:
   workflow_dispatch:
-    inputs:
-      kernel_version:
-        description: 'Versi / tag rilis kernel (contoh: v1.0)'
-        required: false
-        default: 'v1.0'
-      walt_patch_url:
-        description: 'URL file .patch WALT untuk android12-5.10 (opsional jika sudah ada di source)'
-        required: false
-        default: ''
-      default_governor:
-        description: 'CPU Governor default (schedutil / performance / ondemand / conservative)'
-        required: false
-        default: 'schedutil'
-      anykernel_repo:
-        description: 'URL repo AnyKernel3 (sesuaikan dengan repo perangkat Anda)'
-        required: false
-        default: 'https://github.com/osm0sis/AnyKernel3.git'
-      clean_build:
-        description: 'Bersihkan folder out sebelum build (true/false)'
-        required: false
-        default: 'false'
-      create_release:
-        description: 'Buat GitHub Release otomatis (true/false)'
-        required: false
-        default: 'false'
-
-env:
-  ARCH: arm64
-  SUBARCH: arm64
-  OUT_DIR: out
-  DEFCONFIG: gki_defconfig
-  CLANG_VERSION: r487747c
 
 jobs:
-  build-gki:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+  build:
+    runs-on: ubuntu-22.04
     steps:
-      - name: Checkout kernel source
-        uses: actions/checkout@v4
+      - name: Maximize Build Disk Space
+        uses: easimon/maximize-build-space@v10
         with:
-          fetch-depth: 1
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
 
-      - name: Apply WALT patch (optional)
-        if: github.event.inputs.walt_patch_url != ''
-        run: |
-          curl -sL "${{ github.event.inputs.walt_patch_url }}" -o /tmp/walt.patch
-          git apply --3way /tmp/walt.patch
-
-      - name: Install build dependencies
+      - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex git libssl-dev \
-            libelf-dev pahole python3 python3-pip zip unzip zstd cpio
+          sudo apt-get install -y git-core repo gnupg flex bison build-essential \
+            zip curl zlib1g-dev libc6-dev-i386 lib32ncurses-dev x11proto-core-dev \
+            libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip python3 ccache
 
       - name: Setup ccache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-gki-5.10-bbr-wg-walt-opt-${{ github.sha }}
+          path: ~/.ccache
+          key: ccache-gki-5.10-ksunext-susfs-${{ github.run_id }}
           restore-keys: |
-            ccache-${{ runner.os }}-gki-5.10-bbr-wg-walt-opt-
-            ccache-${{ runner.os }}-gki-5.10-bbr-wg-walt-
-            ccache-${{ runner.os }}-gki-5.10-bbr-wg-
+            ccache-gki-5.10-ksunext-susfs-
 
-      - name: Download Clang toolchain
-        id: clang
-        uses: actions/cache@v4
-        with:
-          path: ~/toolchains/clang
-          key: clang-${{ env.CLANG_VERSION }}
-
-      - name: Fetch Clang if not cached
-        if: steps.clang.outputs.cache-hit != 'true'
+      - name: Sync GKI Source Code
         run: |
-          mkdir -p ~/toolchains/clang
-          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VERSION}.tar.gz" -o /tmp/clang.tar.gz
-          tar -xzf /tmp/clang.tar.gz -C ~/toolchains/clang
-          rm -f /tmp/clang.tar.gz
+          mkdir -p ~/gki && cd ~/gki
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android12-5.10 --depth=1
+          repo sync -j$(nproc) --no-tags --no-clone-bundle
 
-      - name: Clean out directory
-        if: github.event.inputs.clean_build == 'true'
+      - name: Inject KernelSU-Next
         run: |
-          rm -rf "${OUT_DIR}"
+          cd ~/gki/common
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
 
-      - name: Configure and build GKI kernel
+      - name: Apply SUSFS Patches
         run: |
-          export PATH="$HOME/toolchains/clang/bin:/usr/lib/ccache:$PATH"
-          export CC="ccache clang"
-          export LD=ld.lld
-          export AR=llvm-ar
-          export NM=llvm-nm
-          export OBJCOPY=llvm-objcopy
-          export OBJDUMP=llvm-objdump
-          export READELF=llvm-readelf
-          export STRIP=llvm-strip
+          cd ~/gki
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 susfs_src
+          
+          # Patch Kernel common
+          cd ~/gki/common
+          patch -p1 < ../susfs_src/kernel_patches/5.10/5.10_susfs.patch
+          cp ../susfs_src/kernel_patches/fs/susfs.c fs/
+          cp ../susfs_src/kernel_patches/include/linux/susfs.h include/linux/
 
-          make -j$(nproc) O="${OUT_DIR}" ARCH="${ARCH}" LLVM=1 LLVM_IAS=1 "${DEFCONFIG}"
+          # Patch KernelSU-Next for SUSFS
+          cd ~/gki/common/KernelSU-Next
+          patch -p1 < ../../../susfs_src/ksu_patches/ksu_susfs.patch
 
-          # Aktifkan TCP BBR + Fair Queue (fq) sebagai default
-          ./scripts/config --file "${OUT_DIR}/.config" \
-            --enable CONFIG_TCP_CONG_ADVANCED \
-            --enable CONFIG_TCP_CONG_BBR \
-            --disable CONFIG_TCP_CONG_CUBIC \
-            --enable CONFIG_DEFAULT_BBR \
-            --set-str CONFIG_DEFAULT_TCP_CONG "bbr" \
-            --enable CONFIG_NET_SCH_FQ \
-            --enable CONFIG_DEFAULT_FQ
+      - name: Enable Defconfig & Optimization Options
+        run: |
+          cd ~/gki/common
+          cat <<EOT >> arch/arm64/configs/gki_defconfig
 
-          # Aktifkan WireGuard
-          ./scripts/config --file "${OUT_DIR}/.config" \
-            --enable CONFIG_NET_UDP_TUNNEL \
-            --enable CONFIG_WIREGUARD
+          # KernelSU-Next & SUSFS
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_SUS_SU=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSUM=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
 
-          # Aktifkan WALT & CPUFreq Governors
-          ./scripts/config --file "${OUT_DIR}/.config" \
-            --enable CONFIG_SCHED_WALT \
-            --enable CONFIG_CPU_FREQ_GOV_SCHEDUTIL \
-            --enable CONFIG_CPU_FREQ_GOV_PERFORMANCE \
-            --enable CONFIG_CPU_FREQ_GOV_POWERSAVE \
-            --enable CONFIG_CPU_FREQ_GOV_ONDEMAND \
-            --enable CONFIG_CPU_FREQ_GOV_CONSERVATIVE
+          # Network Optimizations (TCP BBR + Fair Queue)
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_DEFAULT_FQ=y
 
-          # Optimasi tambahan: ZSTD compression, block I/O schedulers, NO_HZ_IDLE, PSI
-          ./scripts/config --file "${OUT_DIR}/.config" \
-            --enable CONFIG_CRYPTO_ZSTD \
-            --enable CONFIG_ZSTD_COMPRESS \
-            --enable CONFIG_ZSTD_DECOMPRESS \
-            --enable CONFIG_MQ_IOSCHED_DEADLINE \
-            --enable CONFIG_MQ_IOSCHED_KYBER \
-            --enable CONFIG_NO_HZ_IDLE \
-            --enable CONFIG_PSI
+          # Memory & ZRAM Compression (ZSTD)
+          CONFIG_CRYPTO_ZSTD=y
+          CONFIG_ZSTD_COMPRESS=y
+          CONFIG_ZSTD_DECOMPRESS=y
 
-          GOV="${{ github.event.inputs.default_governor || 'schedutil' }}"
-          case "${GOV}" in
-            performance)
-              ./scripts/config --file "${OUT_DIR}/.config" --enable CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE
-              ;;
-            powersave)
-              ./scripts/config --file "${OUT_DIR}/.config" --enable CONFIG_CPU_FREQ_DEFAULT_GOV_POWERSAVE
-              ;;
-            ondemand)
-              ./scripts/config --file "${OUT_DIR}/.config" --enable CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND
-              ;;
-            conservative)
-              ./scripts/config --file "${OUT_DIR}/.config" --enable CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE
-              ;;
-            *)
-              ./scripts/config --file "${OUT_DIR}/.config" --enable CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
-              ;;
-          esac
+          # Storage I/O Schedulers
+          CONFIG_MQ_IOSCHED_DEADLINE=y
+          CONFIG_MQ_IOSCHED_KYBER=y
 
-          # Sinkronkan dependensi Kconfig dan verifikasi opsi aktif
-          make -j$(nproc) O="${OUT_DIR}" ARCH="${ARCH}" LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_(TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|WIREGUARD|SCHED_WALT|CRYPTO_ZSTD|MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|NO_HZ_IDLE|PSI|CPU_FREQ_GOV_|CPU_FREQ_DEFAULT_GOV_)=" "${OUT_DIR}/.config"
+          # CPUFreq Governors & Power/Latency Balance
+          CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+          CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
+          CONFIG_CPU_FREQ_GOV_POWERSAVE=y
+          CONFIG_CPU_FREQ_GOV_ONDEMAND=y
+          CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+          CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
+          CONFIG_NO_HZ_IDLE=y
+          CONFIG_PSI=y
+          EOT
 
-          make -j$(nproc) O="${OUT_DIR}" ARCH="${ARCH}" LLVM=1 LLVM_IAS=1 \
-            2>&1 | tee build.log
+      - name: Build Kernel
+        run: |
+          cd ~/gki
+          export USE_CCACHE=1
+          export CCACHE_DIR=~/.ccache
+          ccache -M 5G
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
 
       - name: Package with AnyKernel3
         run: |
-          IMAGE="${OUT_DIR}/arch/${ARCH}/boot/Image"
-          if [ ! -f "${IMAGE}" ]; then
-            echo "Image tidak ditemukan di ${IMAGE}, isi folder boot:"
-            ls -la "${OUT_DIR}/arch/${ARCH}/boot/"
-            exit 1
-          fi
+          cd ~
+          git clone https://github.com/osm0sis/AnyKernel3 --depth=1
+          cp ~/gki/out/android12-5.10/dist/Image AnyKernel3/
+          cd AnyKernel3
+          
+          # Set up AnyKernel3 configuration (sesuaikan device.name1 jika bukan zeus)
+          sed -i 's/device.name1=.*/device.name1=zeus/' anykernel.sh
+          sed -i 's/is_slot_device=.*/is_slot_device=1/' anykernel.sh
+          
+          zip -r9 KSU-Next-SUSFS-GKI-5.10-Opt.zip * -x .git README.md
 
-          AK_REPO="${{ github.event.inputs.anykernel_repo || 'https://github.com/osm0sis/AnyKernel3.git' }}"
-          git clone --depth=1 "${AK_REPO}" /tmp/AnyKernel3
-          cp "${IMAGE}" /tmp/AnyKernel3/Image
-
-          VER="${{ github.event.inputs.kernel_version || 'v1.0' }}"
-          ZIP_NAME="GKI-5.10-BBR-WG-WALT-OPT-${VER}-${GITHUB_SHA::7}.zip"
-          cd /tmp/AnyKernel3
-          zip -r9 "${GITHUB_WORKSPACE}/${ZIP_NAME}" . -x '*.git*'
-          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
-
-      - name: Upload build artifacts
-        if: always()
+      - name: Upload Flashable Zip
         uses: actions/upload-artifact@v4
         with:
-          name: gki-5.10-bbr-wg-walt-opt-${{ github.event.inputs.kernel_version || 'v1.0' }}
-          path: |
-            GKI-5.10-BBR-WG-WALT-OPT-*.zip
-            build.log
-          if-no-files-found: ignore
-
-      - name: Create GitHub Release
-        if: success() && github.event.inputs.create_release == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.kernel_version || 'v1.0' }}-${{ github.run_number }}
-          name: GKI 5.10 BBR + WG + WALT + Opts (${{ github.event.inputs.kernel_version || 'v1.0' }})
-          files: |
-            ${{ env.ZIP_NAME }}
-            build.log
+          name: KSU-Next-SUSFS-GKI-5.10-Opt-zeus
+          path: ~/AnyKernel3/KSU-Next-SUSFS-GKI-5.10-Opt.zip
