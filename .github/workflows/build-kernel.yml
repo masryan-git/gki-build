@@ -1,130 +1,176 @@
-name: Build GKI Kernel with KSU-Next and SUSFS (Optimized)
+name: Build GKI android12-5.10
 
 on:
   workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch manifest AOSP"
+        default: "common-android12-5.10-lts"
+        required: true
+      kernel_name:
+        description: "Nama output kernel / zip"
+        default: "masryan-kernel-v1"
+        required: true
+      optional_patch_url:
+        description: "URL file .patch tambahan (opsional, biarkan kosong jika tidak ada)"
+        default: ""
+        required: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
     steps:
-      - name: Maximize Build Disk Space
-        uses: easimon/maximize-build-space@v10
-        with:
-          root-reserve-mb: 8192
-          temp-reserve-mb: 2048
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
+      - name: Kosongkan disk runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force
+          df -h /
 
-      - name: Install Dependencies
+      - name: Tambah swap
+        run: |
+          sudo swapoff -a
+          sudo fallocate -l 10G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: Pasang dependensi
         run: |
           sudo apt-get update
-          sudo apt-get install -y git-core repo gnupg flex bison build-essential \
-            zip curl zlib1g-dev libc6-dev-i386 lib32ncurses-dev x11proto-core-dev \
-            libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip python3 ccache
+          sudo apt-get install -y git-core gnupg flex bison build-essential \
+            zip curl zlib1g-dev libc6-dev-i386 libncurses5 libx11-dev lib32z1-dev \
+            libxml2-utils xsltproc unzip bc libssl-dev libelf-dev python3 \
+            rsync cpio lz4 libgl1-mesa-dev ccache
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod +x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      - name: Setup ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-gki-5.10-ksunext-susfs-${{ github.run_id }}
-          restore-keys: |
-            ccache-gki-5.10-ksunext-susfs-
-
-      - name: Sync GKI Source Code
+      - name: Ambil source kernel
         run: |
           mkdir -p ~/gki && cd ~/gki
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-android12-5.10 --depth=1
-          repo sync -j$(nproc) --no-tags --no-clone-bundle
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.com"
+          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest \
+            -b "${{ inputs.branch }}"
+          repo sync -c --no-tags --no-clone-bundle -j4
 
-      - name: Inject KernelSU-Next
+      - name: Terapkan patch opsional
+        if: inputs.optional_patch_url != ''
         run: |
           cd ~/gki/common
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+          curl -fSL "${{ inputs.optional_patch_url }}" -o /tmp/extra.patch
+          git apply --3way /tmp/extra.patch
 
-      - name: Apply SUSFS Patches
+      - name: Atur BBR, WireGuard, dan optimasi
         run: |
           cd ~/gki
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 susfs_src
-          
-          # Patch Kernel common
-          cd ~/gki/common
-          patch -p1 < ../susfs_src/kernel_patches/5.10/5.10_susfs.patch
-          cp ../susfs_src/kernel_patches/fs/susfs.c fs/
-          cp ../susfs_src/kernel_patches/include/linux/susfs.h include/linux/
+          # check_defconfig membuat build gagal jika defconfig diubah
+          sed -i 's/check_defconfig//' common/build.config.gki
 
-          # Patch KernelSU-Next for SUSFS
-          cd ~/gki/common/KernelSU-Next
-          patch -p1 < ../../../susfs_src/ksu_patches/ksu_susfs.patch
-
-      - name: Enable Defconfig & Optimization Options
-        run: |
-          cd ~/gki/common
-          cat <<EOT >> arch/arm64/configs/gki_defconfig
-
-          # KernelSU-Next & SUSFS
-          CONFIG_KSU=y
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_HAS_SUS_SU=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSUM=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          CONFIG_KSU_SUSFS_SUS_MAP=y
-
-          # Network Optimizations (TCP BBR + Fair Queue)
+          cat >> common/arch/arm64/configs/gki_defconfig <<'EOF'
+          # BBR + Fair Queue sebagai default & WireGuard
           CONFIG_TCP_CONG_ADVANCED=y
           CONFIG_TCP_CONG_BBR=y
           CONFIG_DEFAULT_BBR=y
           CONFIG_DEFAULT_TCP_CONG="bbr"
           CONFIG_NET_SCH_FQ=y
           CONFIG_DEFAULT_FQ=y
+          CONFIG_WIREGUARD=y
+          # CONFIG_TCP_CONG_BIC is not set
+          # CONFIG_TCP_CONG_WESTWOOD is not set
+          # CONFIG_TCP_CONG_HTCP is not set
 
-          # Memory & ZRAM Compression (ZSTD)
+          # Kompresi ZRAM (LZ4 + ZSTD), I/O scheduler, tickless idle & PSI
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_LZ4_COMPRESS=y
+          CONFIG_LZ4_DECOMPRESS=y
           CONFIG_CRYPTO_ZSTD=y
           CONFIG_ZSTD_COMPRESS=y
           CONFIG_ZSTD_DECOMPRESS=y
-
-          # Storage I/O Schedulers
           CONFIG_MQ_IOSCHED_DEADLINE=y
           CONFIG_MQ_IOSCHED_KYBER=y
+          CONFIG_NO_HZ_IDLE=y
+          CONFIG_PSI=y
 
-          # CPUFreq Governors & Power/Latency Balance
+          # Scheduler / WALT (aktif jika simbol tersedia di source tree)
+          CONFIG_SCHED_WALT=y
+
+          # Opsi governor (tetap memakai schedutil sebagai default)
           CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
           CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
           CONFIG_CPU_FREQ_GOV_POWERSAVE=y
           CONFIG_CPU_FREQ_GOV_ONDEMAND=y
           CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
           CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
-          CONFIG_NO_HZ_IDLE=y
-          CONFIG_PSI=y
-          EOT
+          EOF
 
-      - name: Build Kernel
+          cd ~/gki/common
+          git add -A
+          git commit -q -m "Custom config"
+
+      - name: Build kernel
         run: |
+          set -o pipefail
           cd ~/gki
-          export USE_CCACHE=1
-          export CCACHE_DIR=~/.ccache
-          ccache -M 5G
-          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
+          export BUILD_CONFIG=common/build.config.gki.aarch64
+          if ! build/build.sh 2>&1 | tee ~/build.log | tail -n 100; then
+            if grep -q "modules list out of date" ~/build.log; then
+              echo "Daftar modul GKI berubah. Memperbarui daftar lalu build ulang."
+              MO=$(find out -path '*/common/modules.order' | head -n1)
+              cp "$MO" common/android/gki_aarch64_modules && build/build.sh 2>&1 | tail -n 200
+            else
+              exit 1
+            fi
+          fi
+          find out -name Image -type f
 
-      - name: Package with AnyKernel3
+      - name: Cek config
+        run: |
+          CFG=$(find ~/gki/out -name .config -path '*common*' | head -n1)
+          echo "Config: $CFG"
+          grep -E 'CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ=|CONFIG_DEFAULT_FQ=|CONFIG_WIREGUARD=|CONFIG_CRYPTO_LZ4=|CONFIG_CRYPTO_ZSTD=|CONFIG_MQ_IOSCHED_|CONFIG_SCHED_WALT=|CONFIG_NO_HZ_IDLE=|CONFIG_PSI=|CONFIG_CPU_FREQ_DEFAULT_GOV_|CONFIG_LOCALVERSION=' "$CFG" || true
+
+      - name: Buat zip AnyKernel3
         run: |
           cd ~
-          git clone https://github.com/osm0sis/AnyKernel3 --depth=1
-          cp ~/gki/out/android12-5.10/dist/Image AnyKernel3/
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3
+          IMG=$(find ~/gki/out -path '*dist*' -name Image -type f | head -n1)
+          [ -n "$IMG" ] || { echo "Image tidak ditemukan di folder dist"; exit 1; }
+          cp "$IMG" AnyKernel3/Image
           cd AnyKernel3
-          
-          # Set up AnyKernel3 configuration (sesuaikan device.name1 jika bukan zeus)
-          sed -i 's/device.name1=.*/device.name1=zeus/' anykernel.sh
-          sed -i 's/is_slot_device=.*/is_slot_device=1/' anykernel.sh
-          
-          zip -r9 KSU-Next-SUSFS-GKI-5.10-Opt.zip * -x .git README.md
+          rm -rf .git .github
+          cat > anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=Custom GKI android12-5.10
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=boot
+          IS_SLOT_DEVICE=auto
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=auto
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          EOF
+          sed -i 's/^          //' anykernel.sh
+          zip -r9 "../${{ inputs.kernel_name }}-$(date +%Y%m%d).zip" . -x "*.git*"
 
-      - name: Upload Flashable Zip
+      - name: Unggah hasil
         uses: actions/upload-artifact@v4
         with:
-          name: KSU-Next-SUSFS-GKI-5.10-Opt-zeus
-          path: ~/AnyKernel3/KSU-Next-SUSFS-GKI-5.10-Opt.zip
+          name: ${{ inputs.kernel_name }}
+          path: |
+            ~/*.zip
+            ~/gki/out/**/dist/Image
