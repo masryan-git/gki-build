@@ -11,10 +11,6 @@ on:
         description: "Nama dasar output kernel / zip"
         default: "masryan-kernel-v1"
         required: true
-      neutron_tag:
-        description: "Tag rilis Neutron Clang (kosongkan untuk versi terbaru)"
-        default: ""
-        required: false
 
 jobs:
   build:
@@ -29,13 +25,13 @@ jobs:
               CONFIG_HZ_250=y
               CONFIG_HZ=250
               CONFIG_PREEMPT_VOLUNTARY=y
-            lto_flag: ""
+            lto_mode: "thin"
           - name: performance
             hz_opt: |
               CONFIG_HZ_1000=y
               CONFIG_HZ=1000
               CONFIG_PREEMPT=y
-            lto_flag: "CONFIG_LTO_CLANG_FULL=y"
+            lto_mode: "thin"
 
     steps:
       - name: Kosongkan disk runner
@@ -66,20 +62,6 @@ jobs:
           chmod +x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      - name: Pasang Neutron Clang via AntMan
-        run: |
-          mkdir -p "$HOME/toolchains/neutron-clang"
-          cd "$HOME/toolchains/neutron-clang"
-          curl -fSL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman" -o antman
-          chmod +x antman
-          if [ -n "${{ inputs.neutron_tag }}" ]; then
-            ./antman -S="${{ inputs.neutron_tag }}"
-          else
-            ./antman -S
-          fi
-          ./antman --patch-glibc || true
-          "$HOME/toolchains/neutron-clang/bin/clang" --version
-
       - name: Ambil source kernel
         run: |
           mkdir -p ~/gki && cd ~/gki
@@ -89,10 +71,12 @@ jobs:
             -b "${{ inputs.branch }}"
           repo sync -c --no-tags --no-clone-bundle -j4
 
-      - name: Atur config (${{ matrix.profile.name }})
+      - name: Atur config dan optimasi (${{ matrix.profile.name }})
         run: |
-          cd ~/gki/common
-          cat >> arch/arm64/configs/gki_defconfig <<'EOF'
+          cd ~/gki
+          sed -i 's/check_defconfig//' common/build.config.gki
+
+          cat >> common/arch/arm64/configs/gki_defconfig <<'EOF'
           # BBR + Fair Queue sebagai default & WireGuard
           CONFIG_TCP_CONG_ADVANCED=y
           CONFIG_TCP_CONG_BBR=y
@@ -127,40 +111,43 @@ jobs:
           CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
           EOF
 
-          cat >> arch/arm64/configs/gki_defconfig <<'EOF'
+          cat >> common/arch/arm64/configs/gki_defconfig <<'EOF'
           ${{ matrix.profile.hz_opt }}
-          ${{ matrix.profile.lto_flag }}
           EOF
+
+          cd ~/gki/common
+          git add -A
+          git commit -q -m "Custom config (${{ matrix.profile.name }})"
 
       - name: Build kernel (${{ matrix.profile.name }})
         run: |
           set -o pipefail
-          cd ~/gki/common
-          export PATH="$HOME/toolchains/neutron-clang/bin:/usr/lib/ccache:$PATH"
-          export CC="ccache clang"
-
-          make -j$(nproc) O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- \
-            LLVM=1 LLVM_IAS=1 AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump STRIP=llvm-strip gki_defconfig
-
-          make -j$(nproc) O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- \
-            LLVM=1 LLVM_IAS=1 AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump STRIP=llvm-strip 2>&1 | tee ~/build-${{ matrix.profile.name }}.log | tail -n 120
-
+          cd ~/gki
+          export BUILD_CONFIG=common/build.config.gki.aarch64
+          export LTO="${{ matrix.profile.lto_mode }}"
+          if ! build/build.sh 2>&1 | tee ~/build-${{ matrix.profile.name }}.log | tail -n 120; then
+            if grep -q "modules list out of date" ~/build-${{ matrix.profile.name }}.log; then
+              echo "Daftar modul GKI berubah. Memperbarui daftar lalu build ulang."
+              MO=$(find out -path '*/common/modules.order' | head -n1)
+              cp "$MO" common/android/gki_aarch64_modules && build/build.sh 2>&1 | tee -a ~/build-${{ matrix.profile.name }}.log | tail -n 200
+            else
+              exit 1
+            fi
+          fi
           find out -name Image -type f
 
       - name: Cek config (${{ matrix.profile.name }})
         run: |
-          CFG="$HOME/gki/common/out/.config"
+          CFG=$(find ~/gki/out -name .config -path '*common*' | head -n1)
           echo "Profile: ${{ matrix.profile.name }} | Config: $CFG"
-          grep -E 'CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ=|CONFIG_DEFAULT_FQ=|CONFIG_WIREGUARD=|CONFIG_CRYPTO_LZ4=|CONFIG_CRYPTO_ZSTD=|CONFIG_MQ_IOSCHED_|CONFIG_HZ=|CONFIG_HZ_250=|CONFIG_HZ_1000=|CONFIG_PREEMPT=|CONFIG_PREEMPT_VOLUNTARY=|CONFIG_LTO_CLANG_FULL=|CONFIG_CPU_FREQ_DEFAULT_GOV_' "$CFG" || true
+          grep -E 'CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ=|CONFIG_DEFAULT_FQ=|CONFIG_WIREGUARD=|CONFIG_CRYPTO_LZ4=|CONFIG_CRYPTO_ZSTD=|CONFIG_MQ_IOSCHED_|CONFIG_HZ=|CONFIG_HZ_250=|CONFIG_HZ_1000=|CONFIG_PREEMPT=|CONFIG_PREEMPT_VOLUNTARY=|CONFIG_CPU_FREQ_DEFAULT_GOV_' "$CFG" || true
 
       - name: Buat zip AnyKernel3 (${{ matrix.profile.name }})
         run: |
           cd ~
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "AnyKernel3-${{ matrix.profile.name }}"
-          IMG="$HOME/gki/common/out/arch/arm64/boot/Image"
-          [ -f "$IMG" ] || { echo "Image tidak ditemukan di $IMG"; exit 1; }
+          IMG=$(find ~/gki/out -path '*dist*' -name Image -type f | head -n1)
+          [ -n "$IMG" ] || { echo "Image tidak ditemukan di folder dist"; exit 1; }
           cp "$IMG" "AnyKernel3-${{ matrix.profile.name }}/Image"
           cd "AnyKernel3-${{ matrix.profile.name }}"
           rm -rf .git .github
@@ -194,5 +181,5 @@ jobs:
           name: ${{ inputs.kernel_name }}-${{ matrix.profile.name }}
           path: |
             ~/${{ inputs.kernel_name }}-${{ matrix.profile.name }}-*.zip
-            ~/gki/common/out/arch/arm64/boot/Image
+            ~/gki/out/**/dist/Image
             ~/build-${{ matrix.profile.name }}.log
