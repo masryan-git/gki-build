@@ -206,12 +206,19 @@ jobs:
           if [ -f "$GITHUB_WORKSPACE/bore.patch" ]; then
             cp "$GITHUB_WORKSPACE/bore.patch" /tmp/borepatch/0001.patch
           else
-            git clone --filter=blob:none --no-checkout --single-branch --shallow-since=2025-06-01 -b v1llhaze-Sheena https://github.com/vlxlxlv/android-kernel-common-5.10.git /tmp/bore
-            C=$(git -C /tmp/bore log --no-merges --reverse -i -E --grep='(^|[^a-z])(sched)?bore([^a-z]|$)' --format=%H -- kernel include init)
+            # BORE 5.3.0 dari kernel Infinix 5.10.276 (MZACKS95)
+            git clone --filter=blob:none --no-checkout --single-branch --depth=200 -b bore-bbrv3 https://github.com/MZACKS95/android_kernel_common-5.10.276.git /tmp/bore
+            C=""
+            for c in $(git -C /tmp/bore log --no-merges --reverse -i -E --grep='(^|[^a-z])(sched)?bore([^a-z]|$)' --format=%H); do
+              git -C /tmp/bore rev-parse -q --verify "$c^" >/dev/null || continue
+              [ -n "$(git -C /tmp/bore diff --name-only "$c^" "$c" -- kernel include init)" ] && C="$C $c"
+            done
             echo "Commit BORE:"; for c in $C; do git -C /tmp/bore log -1 --oneline "$c"; done
-            N=$(echo "$C" | grep -c . || true)
-            [ "$N" -ge 1 ] && [ "$N" -le 10 ] || { echo "Jumlah commit BORE tidak wajar: $N"; exit 1; }
-            i=0; for c in $C; do i=$((i+1)); git -C /tmp/bore format-patch -1 "$c" --stdout > /tmp/borepatch/$(printf '%04d' $i).patch; done
+            N=$(echo $C | wc -w)
+            if [ "$N" -lt 1 ] || [ "$N" -gt 10 ]; then
+              echo "Jumlah commit BORE tidak wajar: $N. Riwayat terbaru:"; git -C /tmp/bore log --oneline -40; exit 1
+            fi
+            i=0; for c in $C; do i=$((i+1)); git -C /tmp/bore format-patch -1 "$c" --stdout -- kernel include init > /tmp/borepatch/$(printf '%04d' $i).patch; done
           fi
           cd ~/gki/common
           cp include/linux/sched.h /tmp/sched.h.orig
