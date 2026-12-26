@@ -123,6 +123,13 @@ if not a + b:
 sisa = [l for l in s.splitlines() if re.search(r'(->|&)rate_limit_us\b', l)]
 assert not sisa, f"xosutil: masih ada rate_limit_us: {sisa}"
 
+# Deklarasi awal: xosu_set_delays bisa dipanggil sebelum definisinya
+m = re.search(r'^struct xosu_policy \{.*?^\};\n', s, re.S | re.M)
+assert m, "xosutil: struct xosu_policy tidak ditemukan"
+s = s[:m.end()] + '\nstatic void xosu_set_delays(struct xosu_policy *sg_policy);\n' + s[m.end():]
+# ATTRIBUTE_GROUPS(sugov) tidak punya garis bawah, jadi diganti terpisah
+s = re.sub(r'\bATTRIBUTE_GROUPS\(sugov\)', 'ATTRIBUTE_GROUPS(xosu)', s)
+
 pathlib.Path('kernel/sched/cpufreq_xosutil.c').write_text(s)
 with open('kernel/sched/Makefile', 'a') as f:
     f.write('obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_xosutil.o\n')
