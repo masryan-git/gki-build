@@ -260,6 +260,13 @@ jobs:
           grep -rq 'config SCHED_BORE' init kernel || { echo "Opsi SCHED_BORE tidak ada"; exit 1; }
           echo 'CONFIG_SCHED_BORE=y' >> arch/arm64/configs/gki_defconfig
 
+      - name: SSG jadi default
+        run: |
+          cd ~/gki/common
+          if [ ! -f block/ssg-iosched.c ]; then echo "SSG tidak ada, dilewati"; exit 0; fi
+          sed -i '/elevator_get_default(struct request_queue/,/^}/s/elevator_get(q, "[a-z-]*", false)/elevator_get(q, "ssg", false)/' block/elevator.c
+          grep -n 'elevator_get(q, "ssg", false)' block/elevator.c
+
       - name: Kompilasi
         run: |
           cd ~/gki
