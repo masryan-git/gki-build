@@ -1,4 +1,4 @@
-name: Build Android12-5.10 GKI (KernelSU-Next + SUSFS)
+name: Build Android12-5.10 GKI (KernelSU-Next + SUSFS + SSG)
 
 on:
   workflow_dispatch:
@@ -97,6 +97,33 @@ jobs:
           CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_ZSTD=y
           EOF
+          # Tambahkan SSG I/O Scheduler
+          test -f "$GITHUB_WORKSPACE/ssg/ssg-iosched.c" || { echo "ssg/ssg-iosched.c tidak ada di repo"; exit 1; }
+          cp "$GITHUB_WORKSPACE"/ssg/*.[ch] block/
+          cat >> block/Kconfig.iosched <<'EOF'
+
+          config MQ_IOSCHED_SSG
+          	tristate "SamSung I/O scheduler"
+          	default y
+          	help
+          	  SamSung I/O scheduler for multi-queue block devices.
+          EOF
+
+          SSG_OBJS="ssg-iosched.o"
+          [ -f block/ssg-stat.c ] && SSG_OBJS="$SSG_OBJS ssg-stat.o"
+          [ -f block/ssg-wb.c ] && SSG_OBJS="$SSG_OBJS ssg-wb.o"
+          if [ -f block/ssg-cgroup.c ]; then
+            SSG_OBJS="$SSG_OBJS ssg-cgroup.o"
+            printf '\nconfig MQ_IOSCHED_SSG_CGROUP\n\tbool "Control Group for SamSung I/O scheduler"\n\tdepends on MQ_IOSCHED_SSG && BLK_CGROUP\n\tdefault y\n' >> block/Kconfig.iosched
+            echo 'CONFIG_MQ_IOSCHED_SSG_CGROUP=y' >> arch/arm64/configs/gki_defconfig
+          fi
+
+          cat >> block/Makefile <<EOF
+          obj-\$(CONFIG_MQ_IOSCHED_SSG)	+= ssg.o
+          ssg-y				:= $SSG_OBJS
+          EOF
+          echo 'CONFIG_MQ_IOSCHED_SSG=y' >> arch/arm64/configs/gki_defconfig
+
           sed -i 's/check_defconfig//' build.config.gki
           # Nama kernel tetap (menghilangkan hash git dan -dirty)
           printf '#!/bin/sh\necho "-android12-9-HYPERION-STRATOS"\n' > scripts/setlocalversion
@@ -116,7 +143,7 @@ jobs:
       - name: Cek opsi yang masuk
         run: |
           CFG=$(find ~/gki/out -name .config | head -n1)
-          for o in TCP_CONG_BBR DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS; do
+          for o in TCP_CONG_BBR DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP; do
             grep -E "^CONFIG_$o=" "$CFG" || echo "TIDAK MASUK: CONFIG_$o"
           done
       - name: Kemas AnyKernel3
