@@ -160,6 +160,24 @@ jobs:
           # Readahead default 128 KB -> 256 KB
           sed -i '/define VM_READAHEAD_PAGES/s/SZ_128K/SZ_256K/' include/linux/mm.h include/linux/pagemap.h
           grep -rn 'define VM_READAHEAD_PAGES.*SZ_256K' include/linux/
+      - name: BBRv3 (WildKernels)
+        run: |
+          git clone --depth=1 https://github.com/WildKernels/kernel_patches.git /tmp/wild
+          echo "Isi common/bbrv3:"; find /tmp/wild/common/bbrv3 -type f | sort
+          mapfile -t P < <(find /tmp/wild/common/bbrv3 -type f -name '*.patch' -path '*5.10*' | sort)
+          [ ${#P[@]} -gt 0 ] || { echo "Patch BBRv3 untuk 5.10 tidak ketemu"; exit 1; }
+          cd ~/gki/common
+          for f in "${P[@]}"; do
+            echo "Pasang $f"
+            patch -p1 --forward --fuzz=2 < "$f" || { echo "GAGAL: $f"; find . -name '*.rej' -exec cat {} +; exit 1; }
+          done
+          if grep -q '^config TCP_CONG_BBR3' net/ipv4/Kconfig; then
+            echo 'CONFIG_TCP_CONG_BBR3=y' >> arch/arm64/configs/gki_defconfig
+            echo "BBRv3 terpasang sebagai algoritma bbr3"
+          else
+            echo "Tidak ada opsi BBR3 terpisah: patch mengubah bbr bawaan"
+          fi
+
       - name: Kompilasi
         run: |
           cd ~/gki
@@ -167,7 +185,7 @@ jobs:
       - name: Cek opsi yang masuk
         run: |
           CFG=$(find ~/gki/out -name .config | head -n1)
-          for o in TCP_CONG_BBR DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP; do
+          for o in TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP; do
             grep -E "^CONFIG_$o=" "$CFG" || echo "TIDAK MASUK: CONFIG_$o"
           done
       - name: Kemas AnyKernel3
