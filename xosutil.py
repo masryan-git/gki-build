@@ -24,6 +24,7 @@ s = re.sub(r'\bto_sugov_', 'to_xosu_', s)
 s = re.sub(r'\bsugov_', 'xosu_', s)
 s = re.sub(r'"sugov', '"xosu', s)
 s = re.sub(r'\bschedutil_gov\b', 'xosutil_gov', s)
+s = re.sub(r'^static (struct cpufreq_governor xosutil_gov)', r'\1', s, flags=re.M)
 s = sub(s, r'\.name\s*=\s*"schedutil"', '.name\t\t\t= "xosutil"', 'nama governor', True)
 
 s = sub(s, r'unsigned int\s+rate_limit_us;',
@@ -126,18 +127,29 @@ pathlib.Path('kernel/sched/cpufreq_xosutil.c').write_text(s)
 with open('kernel/sched/Makefile', 'a') as f:
     f.write('obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_xosutil.o\n')
 
-# Agar Energy Aware Scheduling tetap aktif saat xosutil dipakai
-decl = 'extern struct cpufreq_governor xosutil_gov;\n'
-o = src.read_text()
-o, n = re.subn(r'(policy->governor|old_gov) == &schedutil_gov',
-               r'(\1 == &schedutil_gov || \1 == &xosutil_gov)', o)
-if n:
-    o = o.replace('#ifdef CONFIG_ENERGY_MODEL\n', '#ifdef CONFIG_ENERGY_MODEL\n' + decl, 1)
-    src.write_text(o)
-top = pathlib.Path('kernel/sched/topology.c')
-t = top.read_text()
-t = sub(t, 'extern struct cpufreq_governor schedutil_gov;\n',
-        'extern struct cpufreq_governor schedutil_gov;\n' + decl, 'extern EAS')
-t = sub(t, r'gov != &schedutil_gov', 'gov != &schedutil_gov && gov != &xosutil_gov', 'cek EAS', True)
-top.write_text(t)
-print(f"xosutil terpasang (kait EAS di schedutil: {n})")
+# Agar Energy Aware Scheduling tetap aktif saat xosutil dipakai.
+# Deklarasi ditaruh di akhir sched.h supaya terlihat oleh semua file sched.
+with open('kernel/sched/sched.h', 'a') as f:
+    f.write('\nextern struct cpufreq_governor xosutil_gov;\n')
+
+def ganti(m):
+    x, op = m.group(1), m.group(2)
+    gabung = '&&' if op == '!=' else '||'
+    return f'({x} {op} &schedutil_gov {gabung} {x} {op} &xosutil_gov)'
+
+total = 0
+for p in sorted(pathlib.Path('kernel/sched').glob('*.c')):
+    if p.name == 'cpufreq_xosutil.c':
+        continue
+    o, n = re.subn(r'([A-Za-z_][\w>.-]*)\s*(==|!=)\s*&schedutil_gov\b', ganti, p.read_text())
+    if n:
+        p.write_text(o)
+        print(f"xosutil: EAS dikaitkan di {p.name} ({n})")
+        total += n
+if not total:
+    print("::warning::xosutil: cek EAS tidak ditemukan")
+    for p in sorted(pathlib.Path('kernel/sched').glob('*.[ch]')):
+        for no, l in enumerate(p.read_text().splitlines(), 1):
+            if 'schedutil' in l and 'xosutil' not in p.name:
+                print(f"{p.name}:{no}: {l.strip()}")
+print("xosutil terpasang")
