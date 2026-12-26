@@ -202,17 +202,37 @@ jobs:
       - name: BORE
         if: ${{ inputs.bore }}
         run: |
-          echo "File BORE yang tersedia:"; find /tmp/wild -ipath '*bore*' -type f | sort
-          P=$(find /tmp/wild -ipath '*bore*' -name '*.patch' | grep '5\.10' | sort || true)
-          if [ "$(echo "$P" | grep -c .)" -gt 1 ]; then P=$(echo "$P" | grep android12 || true); fi
-          [ "$(echo "$P" | grep -c .)" = 1 ] || { echo "Patch BORE 5.10 belum pasti: $P"; exit 1; }
+          rm -rf /tmp/bore /tmp/borepatch; mkdir -p /tmp/borepatch
+          if [ -f "$GITHUB_WORKSPACE/bore.patch" ]; then
+            cp "$GITHUB_WORKSPACE/bore.patch" /tmp/borepatch/0001.patch
+          else
+            git clone --filter=blob:none --no-checkout --single-branch --shallow-since=2025-06-01 -b v1llhaze-Sheena https://github.com/vlxlxlv/android-kernel-common-5.10.git /tmp/bore
+            C=$(git -C /tmp/bore log --no-merges --reverse -i -E --grep='(^|[^a-z])(sched)?bore([^a-z]|$)' --format=%H -- kernel include init)
+            echo "Commit BORE:"; for c in $C; do git -C /tmp/bore log -1 --oneline "$c"; done
+            N=$(echo "$C" | grep -c . || true)
+            [ "$N" -ge 1 ] && [ "$N" -le 10 ] || { echo "Jumlah commit BORE tidak wajar: $N"; exit 1; }
+            i=0; for c in $C; do i=$((i+1)); git -C /tmp/bore format-patch -1 "$c" --stdout > /tmp/borepatch/$(printf '%04d' $i).patch; done
+          fi
           cd ~/gki/common
-          echo "Pasang $P"
           cp include/linux/sched.h /tmp/sched.h.orig
-          patch -p1 --forward --fuzz=2 < "$P"
+          for p in /tmp/borepatch/*.patch; do
+            grep -m1 '^Subject:' "$p" || true
+            patch -p1 --forward --fuzz=2 < "$p" || { find . -name '*.rej' -exec cat {} +; exit 1; }
+          done
+          # Fix freeze (Pzqqt): vruntime harus tetap bertambah saat BORE aktif
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path('kernel/sched/fair.c'); s = p.read_text()
+          line = r'([ \t]*curr->vruntime \+= calc_delta_fair\(delta_exec, curr\);\n)'
+          s, n = re.subn(r'#else[^\n]*CONFIG_SCHED_BORE[^\n]*\n' + line + r'([ \t]*#endif[^\n]*\n)', r'\2\1', s)
+          p.write_text(s); print('fix freeze diterapkan:', n)
+          a = s.index('static void update_curr(')
+          print(s[a:s.index('\n}\n', a) + 2])
+          PY
           if diff /tmp/sched.h.orig include/linux/sched.h | grep -E '^>\s+(u8|u16|u32|u64|s64|int|long|unsigned|bool|struct [a-z_]+)\b[^()]*;'; then
             echo "BORE menambah field di sched.h: tidak aman KMI"; exit 1
           fi
+          grep -rq 'config SCHED_BORE' init kernel || { echo "Opsi SCHED_BORE tidak ada"; exit 1; }
           echo 'CONFIG_SCHED_BORE=y' >> arch/arm64/configs/gki_defconfig
 
       - name: Kompilasi
