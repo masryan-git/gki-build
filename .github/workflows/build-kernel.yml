@@ -236,9 +236,27 @@ jobs:
           a = s.index('static void update_curr(')
           print(s[a:s.index('\n}\n', a) + 2])
           PY
-          if diff /tmp/sched.h.orig include/linux/sched.h | grep -E '^>\s+(u8|u16|u32|u64|s64|int|long|unsigned|bool|struct [a-z_]+)\b[^()]*;'; then
-            echo "BORE menambah field di sched.h: tidak aman KMI"; exit 1
-          fi
+          # Field baru hanya boleh berada di dalam slot cadangan ANDROID_KABI_*
+          diff -U6 /tmp/sched.h.orig include/linux/sched.h || true
+          python3 - <<'PY'
+          import re, pathlib
+          def fields(path):
+              s = pathlib.Path(path).read_text()
+              while True:
+                  m = re.search(r'\b_?ANDROID_KABI_\w+\s*\(', s)
+                  if not m: break
+                  i, d = m.end(), 1
+                  while d:
+                      d += {'(': 1, ')': -1}.get(s[i], 0); i += 1
+                  s = s[:m.start()] + s[i:]
+              pat = r'^\s+(?:u8|u16|u32|u64|s64|int|long|unsigned|bool|struct \w+)\b[^()\n]*;'
+              return [l.strip() for l in re.findall(pat, s, re.M)]
+          import collections
+          extra = collections.Counter(fields('include/linux/sched.h')) - collections.Counter(fields('/tmp/sched.h.orig'))
+          if extra:
+              raise SystemExit(f'Field di luar slot KABI, tidak aman KMI: {list(extra)}')
+          print('Cek KMI lolos: field BORE ada di slot cadangan')
+          PY
           grep -rq 'config SCHED_BORE' init kernel || { echo "Opsi SCHED_BORE tidak ada"; exit 1; }
           echo 'CONFIG_SCHED_BORE=y' >> arch/arm64/configs/gki_defconfig
 
