@@ -6,7 +6,7 @@ on:
       manifest_branch:
         description: 'Branch manifest GKI'
         required: true
-        default: 'common-android12-5.10'
+        default: 'common-android12-5.10-2024-11'
 
 jobs:
   build-kernel:
@@ -31,7 +31,13 @@ jobs:
         run: |
           mkdir -p ~/gki && cd ~/gki
           repo init -u https://android.googlesource.com/kernel/manifest -b "${{ github.event.inputs.manifest_branch }}" --depth=1
+          B="${{ github.event.inputs.manifest_branch }}"
+          B="${B#common-}"
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/$B" | grep -q deprecated; then
+            sed -i "s#\"$B\"#\"deprecated/$B\"#g" .repo/manifests/default.xml
+          fi
           repo sync -c -j$(nproc) --no-tags --no-clone-bundle
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
 
       - name: KernelSU-Next dan SUSFS
         run: |
@@ -41,7 +47,7 @@ jobs:
           git clone --depth=1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git ~/susfs
           cp ~/susfs/kernel_patches/fs/* fs/
           cp ~/susfs/kernel_patches/include/linux/* include/linux/
-          patch -p1 --fuzz=3 < ~/susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch
+          patch -p1 --fuzz=3 < ~/susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || { find . -name '*.rej' -exec cat {} +; exit 1; }
 
           printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\n' >> arch/arm64/configs/gki_defconfig
           sed -i 's/check_defconfig//' build.config.gki
