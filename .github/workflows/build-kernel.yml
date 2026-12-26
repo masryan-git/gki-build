@@ -190,7 +190,12 @@ jobs:
           [ "$(echo "$P" | grep -c .)" = 1 ] || { echo "Patch ADIOS 5.10 belum pasti: $P"; exit 1; }
           cd ~/gki/common
           echo "Pasang $P"
-          patch -p1 --forward --fuzz=2 < "$P"
+          if ! patch -p1 --forward --fuzz=2 < "$P"; then
+            # Hanya elevator.c yang boleh ditolak (ADIOS tetap bisa dipilih manual)
+            [ "$(find . -name '*.rej')" = "./block/elevator.c.rej" ] || exit 1
+            cat block/elevator.c.rej
+            rm block/elevator.c.rej
+          fi
           grep -q 'config MQ_IOSCHED_ADIOS' block/Kconfig.iosched || { echo "Opsi ADIOS tidak ada di Kconfig"; exit 1; }
           echo 'CONFIG_MQ_IOSCHED_ADIOS=y' >> arch/arm64/configs/gki_defconfig
 
