@@ -28,7 +28,6 @@ jobs:
           git config --global user.name "GKI Builder"
           git config --global user.email "builder@github.com"
           git config --global color.ui false
-
       - name: Sinkronisasi source
         run: |
           mkdir -p ~/gki && cd ~/gki
@@ -40,12 +39,10 @@ jobs:
           fi
           repo sync -c -j$(nproc) --no-tags --no-clone-bundle
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
-
       - name: KernelSU-Next dan SUSFS
         run: |
           cd ~/gki/common
           curl -fLSs https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh | bash -s dev-susfs
-
           git clone --depth=1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git ~/susfs
           cp ~/susfs/kernel_patches/fs/* fs/
           cp ~/susfs/kernel_patches/include/linux/* include/linux/
@@ -75,13 +72,14 @@ jobs:
           patch -p1 --fuzz=3 < ~/susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch || { find . -name '*.rej' -exec cat {} +; exit 1; }
           python3 ~/statfix.py paste
           sed -n '/vfs_statx(int/,/^}/p' fs/stat.c
-
           printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\n' >> arch/arm64/configs/gki_defconfig
-
           # Jaringan dan RAM (algoritma ZRAM)
           cat >> arch/arm64/configs/gki_defconfig <<'EOF'
           CONFIG_TCP_CONG_ADVANCED=y
           CONFIG_TCP_CONG_BBR=y
+          CONFIG_TCP_CONG_BIC=y
+          CONFIG_TCP_CONG_WESTWOOD=y
+          CONFIG_TCP_CONG_HTCP=y
           CONFIG_DEFAULT_BBR=y
           CONFIG_NET_SCH_FQ=y
           CONFIG_NET_SCH_DEFAULT=y
@@ -99,7 +97,6 @@ jobs:
           CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_ZSTD=y
           EOF
-
           sed -i 's/check_defconfig//' build.config.gki
           # Nama kernel tetap (menghilangkan hash git dan -dirty)
           printf '#!/bin/sh\necho "-android12-9-HYPERION-STRATOS"\n' > scripts/setlocalversion
@@ -109,19 +106,19 @@ jobs:
           sed -i '/cpufreq_default_governor(void)/,/}/s/return &schedutil_gov;/return \&xosutil_gov;/' kernel/sched/cpufreq_schedutil.c
           grep -n 'return &xosutil_gov;' kernel/sched/cpufreq_schedutil.c
           sed -i 's/vm_flags_clear(new_vma, VM_PAD_MASK);/new_vma->vm_flags \&= ~VM_PAD_MASK;/' mm/mmap.c
-
+          # Readahead default 128 KB -> 256 KB
+          sed -i '/define VM_READAHEAD_PAGES/s/SZ_128K/SZ_256K/' include/linux/mm.h include/linux/pagemap.h
+          grep -rn 'define VM_READAHEAD_PAGES.*SZ_256K' include/linux/
       - name: Kompilasi
         run: |
           cd ~/gki
           LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
-
       - name: Cek opsi yang masuk
         run: |
           CFG=$(find ~/gki/out -name .config | head -n1)
           for o in TCP_CONG_BBR DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS; do
             grep -E "^CONFIG_$o=" "$CFG" || echo "TIDAK MASUK: CONFIG_$o"
           done
-
       - name: Kemas AnyKernel3
         run: |
           IMAGE=$(find ~/gki/out -path '*/dist/Image' | head -n1)
@@ -129,7 +126,6 @@ jobs:
           cp "$IMAGE" AnyKernel3/
           cd AnyKernel3
           zip -r9 ../KSUN-SUSFS-android12-5.10-AnyKernel3.zip . -x '.git*' README.md
-
       - uses: actions/upload-artifact@v4
         with:
           name: KSUN-SUSFS-android12-5.10
