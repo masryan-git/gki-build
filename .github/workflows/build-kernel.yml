@@ -164,13 +164,13 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/WildKernels/kernel_patches.git /tmp/wild
           echo "Isi common/bbrv3:"; find /tmp/wild/common/bbrv3 -type f | sort
-          mapfile -t P < <(find /tmp/wild/common/bbrv3 -type f -name '*.patch' -path '*5.10*' | sort)
-          [ ${#P[@]} -gt 0 ] || { echo "Patch BBRv3 untuk 5.10 tidak ketemu"; exit 1; }
+          # Hanya SATU patch, sesuai branch manifest (lts atau bukan)
+          B="${{ github.event.inputs.manifest_branch }}"
+          f="/tmp/wild/common/bbrv3/0001-net-tcp-backport-BBRv3-to-${B#common-}.patch"
+          [ -f "$f" ] || { echo "Patch tidak ketemu: $f"; exit 1; }
           cd ~/gki/common
-          for f in "${P[@]}"; do
-            echo "Pasang $f"
-            patch -p1 --forward --fuzz=2 < "$f" || { echo "GAGAL: $f"; find . -name '*.rej' -exec cat {} +; exit 1; }
-          done
+          echo "Pasang $f"
+          patch -p1 --forward --fuzz=2 < "$f" || { echo "GAGAL: $f"; exit 1; }
           if grep -q '^config TCP_CONG_BBR3' net/ipv4/Kconfig; then
             echo 'CONFIG_TCP_CONG_BBR3=y' >> arch/arm64/configs/gki_defconfig
             echo "BBRv3 terpasang sebagai algoritma bbr3"
