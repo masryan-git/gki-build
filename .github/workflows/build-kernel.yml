@@ -1,4 +1,4 @@
-name: Build Android12-5.10 GKI (KernelSU-Next + SUSFS + SSG)
+name: Build Android12-5.10 GKI (KernelSU-Next + SUSFS + SSG + ADIOS)
 
 on:
   workflow_dispatch:
@@ -7,6 +7,10 @@ on:
         description: 'Branch manifest GKI'
         required: true
         default: 'common-android12-5.10-lts'
+      bore:
+        description: 'Pasang BORE'
+        type: boolean
+        default: false
 
 jobs:
   build-kernel:
@@ -178,6 +182,34 @@ jobs:
             echo "Tidak ada opsi BBR3 terpisah: patch mengubah bbr bawaan"
           fi
 
+      - name: ADIOS (WildKernels)
+        run: |
+          echo "File ADIOS:"; find /tmp/wild/common/adios -type f | sort
+          P=$(find /tmp/wild/common/adios -name '*.patch' | grep '5\.10' | sort || true)
+          if [ "$(echo "$P" | grep -c .)" -gt 1 ]; then P=$(echo "$P" | grep -E 'android12|12-5' || true); fi
+          [ "$(echo "$P" | grep -c .)" = 1 ] || { echo "Patch ADIOS 5.10 belum pasti: $P"; exit 1; }
+          cd ~/gki/common
+          echo "Pasang $P"
+          patch -p1 --forward --fuzz=2 < "$P"
+          grep -q 'config MQ_IOSCHED_ADIOS' block/Kconfig.iosched || { echo "Opsi ADIOS tidak ada di Kconfig"; exit 1; }
+          echo 'CONFIG_MQ_IOSCHED_ADIOS=y' >> arch/arm64/configs/gki_defconfig
+
+      - name: BORE
+        if: ${{ inputs.bore }}
+        run: |
+          echo "File BORE yang tersedia:"; find /tmp/wild -ipath '*bore*' -type f | sort
+          P=$(find /tmp/wild -ipath '*bore*' -name '*.patch' | grep '5\.10' | sort || true)
+          if [ "$(echo "$P" | grep -c .)" -gt 1 ]; then P=$(echo "$P" | grep android12 || true); fi
+          [ "$(echo "$P" | grep -c .)" = 1 ] || { echo "Patch BORE 5.10 belum pasti: $P"; exit 1; }
+          cd ~/gki/common
+          echo "Pasang $P"
+          cp include/linux/sched.h /tmp/sched.h.orig
+          patch -p1 --forward --fuzz=2 < "$P"
+          if diff /tmp/sched.h.orig include/linux/sched.h | grep -E '^>\s+(u8|u16|u32|u64|s64|int|long|unsigned|bool|struct [a-z_]+)\b[^()]*;'; then
+            echo "BORE menambah field di sched.h: tidak aman KMI"; exit 1
+          fi
+          echo 'CONFIG_SCHED_BORE=y' >> arch/arm64/configs/gki_defconfig
+
       - name: Kompilasi
         run: |
           cd ~/gki
@@ -185,7 +217,7 @@ jobs:
       - name: Cek opsi yang masuk
         run: |
           CFG=$(find ~/gki/out -name .config | head -n1)
-          for o in TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP; do
+          for o in TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_TCP_CONG DEFAULT_NET_SCH NET_SCH_CAKE WIREGUARD IP_NF_TARGET_TTL IP_SET CRYPTO_LZ4 CRYPTO_ZSTD KSU KSU_SUSFS MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP MQ_IOSCHED_ADIOS SCHED_BORE; do
             grep -E "^CONFIG_$o=" "$CFG" || echo "TIDAK MASUK: CONFIG_$o"
           done
       - name: Kemas AnyKernel3
