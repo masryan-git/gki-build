@@ -39,6 +39,27 @@ jobs:
           fi
           repo sync -c -j$(nproc) --no-tags --no-clone-bundle
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
+      - name: Cari source SSG
+        run: |
+          D="$GITHUB_WORKSPACE/ssg"
+          if [ -f "$D/ssg-iosched.c" ]; then echo "Pakai folder ssg/ dari repo"; exit 0; fi
+          export GIT_TERMINAL_PROMPT=0
+          for S in vlxlxlv/android-kernel-common-5.10@v1llhaze-Sheena bachnxuan/android12-5.10-lts@esk/main ESK-Project/android12-5.10-gki@; do
+            R="${S%@*}"; B="${S#*@}"
+            rm -rf /tmp/ssgsrc
+            git clone --depth=1 --filter=blob:none --sparse ${B:+-b "$B"} "https://github.com/$R.git" /tmp/ssgsrc || { echo "Gagal clone $R"; continue; }
+            git -C /tmp/ssgsrc sparse-checkout set block
+            if [ -f /tmp/ssgsrc/block/ssg-iosched.c ]; then
+              mkdir -p "$D"
+              cp /tmp/ssgsrc/block/ssg*.[ch] "$D"/
+              echo "SSG KETEMU di $R $B"; ls "$D"
+              grep -n -i ssg /tmp/ssgsrc/block/Kconfig* /tmp/ssgsrc/block/Makefile /tmp/ssgsrc/block/elevator.c || true
+              exit 0
+            fi
+            echo "Tidak ada SSG di $R"
+          done
+          echo "SSG tidak ketemu, build lanjut tanpa SSG"
+
       - name: KernelSU-Next dan SUSFS
         run: |
           cd ~/gki/common
@@ -98,7 +119,7 @@ jobs:
           CONFIG_CRYPTO_ZSTD=y
           EOF
           # Tambahkan SSG I/O Scheduler
-          test -f "$GITHUB_WORKSPACE/ssg/ssg-iosched.c" || { echo "ssg/ssg-iosched.c tidak ada di repo"; exit 1; }
+          if [ -f "$GITHUB_WORKSPACE/ssg/ssg-iosched.c" ]; then
           cp "$GITHUB_WORKSPACE"/ssg/*.[ch] block/
           cat >> block/Kconfig.iosched <<'EOF'
 
@@ -123,6 +144,9 @@ jobs:
           ssg-y				:= $SSG_OBJS
           EOF
           echo 'CONFIG_MQ_IOSCHED_SSG=y' >> arch/arm64/configs/gki_defconfig
+          else
+            echo "SSG dilewati: source tidak ketemu"
+          fi
 
           sed -i 's/check_defconfig//' build.config.gki
           # Nama kernel tetap (menghilangkan hash git dan -dirty)
