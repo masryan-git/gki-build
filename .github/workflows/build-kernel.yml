@@ -12,6 +12,8 @@ jobs:
   build-kernel:
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
+
       - name: Bebaskan disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
@@ -76,6 +78,7 @@ jobs:
 
           printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\n' >> arch/arm64/configs/gki_defconfig
           sed -i 's/check_defconfig//' build.config.gki
+          python3 "$GITHUB_WORKSPACE/xosutil.py"
           sed -i 's/vm_flags_clear(new_vma, VM_PAD_MASK);/new_vma->vm_flags \&= ~VM_PAD_MASK;/' mm/mmap.c
 
       - name: Kompilasi
