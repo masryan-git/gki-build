@@ -110,9 +110,17 @@ s = sub(s, r'tunables->rate_limit_us\s*=[^;]*;',
         'tunables->up_rate_limit_us = policy->cpu < 7 ? 8000 : 4000;\n'
         '\ttunables->down_rate_limit_us = policy->cpu < 4 ? 8000 :\n'
         '\t\t\t\t       policy->cpu < 7 ? 12000 : 30000;', 'nilai awal', True)
-s = sub(s, r'sg_policy->freq_update_delay_ns\s*=\s*sg_policy->tunables->rate_limit_us[^;]*;',
-        'xosu_set_delays(sg_policy);', 'start', True)
-assert not re.search(r'(->|&)rate_limit_us\b', s), "xosutil: masih ada rate_limit_us"
+# LTS baru memakai helper atau cast (s64); tangani semua bentuk
+s = re.sub(r'^static void xosu_update_rate_limit_us\(.*?^\}\n', '', s, flags=re.S | re.M)
+s, a = re.subn(r'\bxosu_update_rate_limit_us\(\s*sg_policy\s*\);',
+               'xosu_set_delays(sg_policy);', s)
+s, b = re.subn(r'sg_policy->freq_update_delay_ns\s*=\s*[^;]*\brate_limit_us\b[^;]*;',
+               'xosu_set_delays(sg_policy);', s)
+if not a + b:
+    print(s[s.find('static int xosu_start'):][:1500])
+    raise SystemExit("xosutil: pola 'start' tidak ditemukan")
+sisa = [l for l in s.splitlines() if re.search(r'(->|&)rate_limit_us\b', l)]
+assert not sisa, f"xosutil: masih ada rate_limit_us: {sisa}"
 
 pathlib.Path('kernel/sched/cpufreq_xosutil.c').write_text(s)
 with open('kernel/sched/Makefile', 'a') as f:
